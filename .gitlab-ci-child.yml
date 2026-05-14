@@ -1,0 +1,760 @@
+variables:
+  GIT_STRATEGY: none
+  # Variables heredadas: SHARED_BUILD_PATH, ARCHITECTURE, SCOPE, CAMERA, etc.
+
+stages:
+  - extractor
+  - localization_filter
+  - dynamic_object_networks
+  - nms
+  - tracking
+  - traffic_signs
+  - outputs
+  - video_generator
+  - deploy
+  - cleanup
+
+default:
+  #tags:          
+  #  - urgente
+  before_script:
+    - |
+      set -e && set -o pipefail && umask 002
+      # 1. Asegurar rutas y configuración inicial
+      # SHARED_BUILD_PATH is passed explicitly from the dynamic pipeline generator.
+      # Fall back to reconstructing it only if not provided.
+      if [ -z "$SHARED_BUILD_PATH" ]; then
+        export SHARED_BUILD_PATH="$CI_BUILDS_DIR/${CI_COMMIT_SHA}"
+      fi
+      echo "INFO: SHARED_BUILD_PATH=$SHARED_BUILD_PATH"
+      cd "$SHARED_BUILD_PATH"
+      
+      # 2. Cargar Configuración
+      set -a && source configs/config.env && set +a
+      export ENVS_DIR="$(dirname $(dirname $CI_BUILDS_DIR))/envs/conda"
+      
+      # 3. Setup Conda
+      export MAMBA_ROOT_PREFIX="/home/${IPN}/miniforge3"
+      eval "$(/home/${IPN}/miniforge3/bin/conda shell.bash hook)"
+      source /home/${IPN}/miniforge3/etc/profile.d/mamba.sh
+
+      # --- LÓGICA DE RUTAS ---
+      export SEQUENCE_PATH=$(echo "$SEQUENCE_PATH" | sed 's:/*$::')
+      CAPSULE_NAME=$(basename "$SEQUENCE_PATH")
+      PARENT_DIR=$(dirname "$SEQUENCE_PATH")
+      SIBLING_EXTRACTED="$PARENT_DIR/extracted_${CAPSULE_NAME}"
+      NESTED_EXTRACTED="$SEQUENCE_PATH/extracted_${CAPSULE_NAME}"
+
+      if [ "$CI_JOB_STAGE" != "extractor" ]; then
+          if [ -d "$SIBLING_EXTRACTED" ]; then
+              echo "✅ Detectada carpeta extraída HERMANA."
+              export SEQUENCE_PATH="$SIBLING_EXTRACTED"
+          elif [ -d "$NESTED_EXTRACTED" ]; then
+              echo "✅ Detectada carpeta extraída ANIDADA."
+              export SEQUENCE_PATH="$NESTED_EXTRACTED"
+          else
+              echo "ℹ️ Usando ruta original."
+          fi
+      fi
+
+      # 1. Asegurar que tenemos las variables del dashboard cargadas
+      if [ -f "$SHARED_BUILD_PATH/configs/config.env" ]; then
+          set -a && source "$SHARED_BUILD_PATH/configs/config.env" && set +a
+      fi
+
+      # 2. Notificar estado RUNNING al Dashboard
+      if [ -d "$SHARED_BUILD_PATH" ]; then
+          cd "$SHARED_BUILD_PATH"
+          # ¡OJO! Aquí forzamos --status "running"
+          # Usamos || true para que si falla el dashboard no pare el pipeline real
+          python3 scripts/monitor_utils.py --capsule "$SEQUENCE_PATH" --stage "$CI_JOB_STAGE" --status "running" || true
+      fi
+
+  after_script:
+    - |
+      echo "🔍 --- INICIO DEBUG DASHBOARD ---"
+      
+      # 1. Recuperar rutas (Igual que antes)
+      if [ -z "$SHARED_BUILD_PATH" ]; then
+        export SHARED_BUILD_PATH="$CI_BUILDS_DIR/${CI_COMMIT_SHA}"
+      fi
+      export SEQUENCE_PATH=$(echo "$SEQUENCE_PATH" | sed 's:/*$::')
+      
+      echo "📂 Shared Path: $SHARED_BUILD_PATH"
+      
+      # 2. Cargar Configuración y Verificar
+      if [ -f "$SHARED_BUILD_PATH/configs/config.env" ]; then
+          echo "✅ Cargando config.env..."
+          echo "📄 CONTENIDO DE CONFIG.ENV:"
+          cat "$SHARED_BUILD_PATH/configs/config.env"
+          echo "--------------------------------"
+          set -a && source "$SHARED_BUILD_PATH/configs/config.env" && set +a
+      else
+          echo "❌ ERROR: No se encuentra configs/config.env"
+      fi
+
+      # 3. Verificar variable crítica
+      echo "📊 LIVE_DASHBOARD_PATH es: '$LIVE_DASHBOARD_PATH'"
+      
+      if [ -z "$LIVE_DASHBOARD_PATH" ]; then
+          echo "❌ ERROR: La variable del dashboard está VACÍA. El script de Python no hará nada."
+      elif [ ! -f "$LIVE_DASHBOARD_PATH" ]; then
+          echo "❌ ERROR: El archivo HTML no existe en la ruta indicada."
+      else
+          echo "✅ El archivo HTML existe. Ejecutando monitor..."
+          
+          if [ -d "$SHARED_BUILD_PATH" ]; then
+              cd "$SHARED_BUILD_PATH"
+              # Ejecutamos SIN el '|| true' para ver si explota
+              python3 scripts/monitor_utils.py --capsule "$SEQUENCE_PATH" --stage "$CI_JOB_STAGE" --status "$CI_JOB_STATUS"
+          else
+             echo "❌ ERROR: No pude entrar en SHARED_BUILD_PATH"
+          fi
+      fi
+      
+      echo "🏁 --- FIN DEBUG DASHBOARD ---"
+
+# ====================================================
+# 1. EXTRACTOR
+# ====================================================
+extractor:
+  stage: extractor
+  script:
+    - |
+      set -e
+      conda activate "$ENVS_DIR/extractor"
+      cd submodules/daredeevil_extraction_tool
+      
+      SEQ_CLEAN=$(echo "$SEQUENCE_PATH" | sed 's:/*$::')
+      PARENT_DIR=$(dirname "$SEQ_CLEAN")
+      CAP_NAME=$(basename "$SEQ_CLEAN")
+      OUTPUT_DIR="$PARENT_DIR/extracted_${CAP_NAME}"
+      
+      echo "🎯 Input: $SEQ_CLEAN"
+      echo "🎯 Output esperada: $OUTPUT_DIR"
+      
+      if [ "$ARCHITECTURE" == "MH" ]; then 
+        TEMPLATE="mh_auto_seq"
+        MASTER_ARG="lidar"
+      else 
+        TEMPLATE="sdv_auto_seq"
+        MASTER_ARG="$CAMERA"
+      fi
+      
+      # --- EXTRACTION_OVERWRITE logic ---
+      if [[ "$EXTRACTION_OVERWRITE" == "false" ]] && [[ -d "$OUTPUT_DIR" ]]; then
+        echo "EXTRACTION_OVERWRITE is false and extracted path $OUTPUT_DIR already exists."
+        echo "Checking if extraction is actually complete..."
+        
+        EXTRACTION_COMPLETE=false
+        if [[ "$ARCHITECTURE" == "MH" ]]; then
+          if [[ -f "$OUTPUT_DIR/sync_lidar.csv" ]]; then
+            EXTRACTION_COMPLETE=true
+            echo "Found sync_lidar.csv - MH extraction appears complete"
+          fi
+        elif [[ "$ARCHITECTURE" == "SW4XX" ]] || [[ "$ARCHITECTURE" == "SDV" ]]; then
+          if [[ -f "$OUTPUT_DIR/sync_${CAMERA}.csv" ]]; then
+            EXTRACTION_COMPLETE=true
+            echo "Found sync_${CAMERA}.csv - ${ARCHITECTURE} extraction appears complete"
+          fi
+        fi
+        
+        if [[ "$EXTRACTION_COMPLETE" == "true" ]]; then
+          echo "Extraction is complete. Skipping extraction."
+          exit 0
+        else
+          echo "Extraction appears incomplete or corrupted. Removing incomplete extraction folder and proceeding."
+          rm -rf "$OUTPUT_DIR"
+          echo "Proceeding with fresh extraction."
+        fi
+      fi
+
+      # Set --force flag if EXTRACTION_OVERWRITE is not explicitly false
+      FORCE_FLAG=""
+      if [[ "$EXTRACTION_OVERWRITE" != "false" ]]; then
+        FORCE_FLAG="--force"
+      fi
+
+      CHECK_FILE="$OUTPUT_DIR/.flags/extractor.done"
+      CMD="python run_pipeline.py sequence=$SEQUENCE_PATH master=$MASTER_ARG pipeline=$TEMPLATE"
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type cpu --cmd '$CMD' && mkdir -p $OUTPUT_DIR/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD" $FORCE_FLAG
+      
+# ====================================================
+# 2. LOCALIZATION
+# ====================================================
+localization_filter:
+  stage: localization_filter
+  needs: [extractor]
+  script:
+    - conda activate "$ENVS_DIR/tracking"
+    - cd submodules/localization
+    - |
+      CHECK_FILE="$SEQUENCE_PATH/.flags/localization_filter.done"
+      
+      # Creamos el script contenedor
+      cat << EOF > build_and_run_loc.sh
+      set -e
+      echo "🔍 Commit actual:" && git log -1 --format="%h"
+
+      if [ "$ARCHITECTURE" == "MH" ]; then
+          ARGS="--master-sensor lidar --platform-type mh"
+      else
+          ARGS="--master-sensor $CAMERA --platform-type sdv"
+      fi
+
+      echo "� Ejecutando Inferencia Localization (Sin GPS)..."
+      python3 ../../scripts/resource_manager.py --type cpu --cmd "python execute_localization.py --sequence $SEQUENCE_PATH \$ARGS --no-compile"
+
+      if [ "$ARCHITECTURE" != "MH" ]; then
+          echo "🚀 Ejecutando Inferencia Localization (Con GPS)..."
+          python3 ../../scripts/resource_manager.py --type cpu --cmd "python execute_localization.py --sequence $SEQUENCE_PATH \$ARGS --use-gps --no-compile"
+      fi
+      
+      mkdir -p $SEQUENCE_PATH/.flags
+      touch $CHECK_FILE
+      EOF
+
+      # El wrapper decide si lanza el bloque
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "bash build_and_run_loc.sh"
+
+# ====================================================
+# 3. PERCEPTION (Detección)
+# ====================================================
+dynamic_objects_2d:
+  stage: dynamic_object_networks
+  needs: [extractor]
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "DYN"'
+  script:
+    - conda activate "$ENVS_DIR/internimage"
+    - cd submodules/internimage/detection
+    - |
+      if [ "$ARCHITECTURE" == "MH" ]; then
+         ARGS="--master-sensor lidar"
+      else
+         ARGS="--master-sensor $CAMERA"
+      fi
+      CHECK_FILE="$SEQUENCE_PATH/.flags/dynamic_objects_2d.done"
+      CMD="python execute_inference.py --sequence $SEQUENCE_PATH --config $DYNAMICS_2D_DET_CONFIG --checkpoint $DYNAMICS_2D_DET_CHECKPOINT $ARGS"
+      
+      WRAPPER_CMD="python3 ../../../scripts/resource_manager.py --type gpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+dyn_3d_mh_voxelnext:
+  stage: dynamic_object_networks
+  needs: [extractor]
+  rules:
+    - if: '$ARCHITECTURE == "MH" && ($SCOPE == "ALL" || $SCOPE == "DYN" || $SCOPE == "TS")'
+  script:
+    - conda activate "$ENVS_DIR/voxelnext"
+    - cd submodules/voxelnext/tools
+    - |
+      CHECK_FILE="$SEQUENCE_PATH/.flags/dyn_3d_mh_voxelnext.done"
+      CMD=""
+      if [[ "$SCOPE" != "TS" ]]; then 
+          CMD="python inference_mh.py --capsule_path $SEQUENCE_PATH --cfg_file $DYNAMICS_3D_DET_CONFIG_VOXELNEXT --ckpt $DYNAMICS_3D_DET_CHECKPOINT_VOXELNEXT"
+      fi
+      if [[ "$SCOPE" != "DYN" ]]; then 
+          if [[ -n "$CMD" ]]; then CMD="$CMD && "; fi
+          CMD="${CMD}python inference_mh.py --capsule_path $SEQUENCE_PATH --cfg_file $TSIGNS_3D_DET_CONFIG_VOXELNEXT --ckpt $TSIGNS_3D_DET_CHECKPOINT_VOXELNEXT"
+      fi
+      
+      WRAPPER_CMD="python3 ../../../scripts/resource_manager.py --type gpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+dyn_3d_mh_lion:
+  stage: dynamic_object_networks
+  needs: [extractor]
+  rules:
+    - if: '$ARCHITECTURE == "MH" && ($SCOPE == "ALL" || $SCOPE == "DYN")'
+  script:
+    - conda activate "$ENVS_DIR/lion"
+    - cd submodules/lion/tools
+    - |
+      CHECK_FILE="$SEQUENCE_PATH/.flags/dyn_3d_mh_lion.done"
+      CMD="python inference_mh.py --capsule_path $SEQUENCE_PATH --cfg_file $DYNAMICS_3D_DET_CONFIG_LION --ckpt $DYNAMICS_3D_DET_CHECKPOINT_LION"
+      
+      WRAPPER_CMD="python3 ../../../scripts/resource_manager.py --type gpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+      
+dynamic_objects_3d_sdv:
+  stage: dynamic_object_networks
+  needs: [extractor]
+  rules:
+    - if: '$ARCHITECTURE == "SDV" && ($SCOPE == "ALL" || $SCOPE == "DYN")'
+  script:
+    - conda activate "$ENVS_DIR/openmmlab"
+    - cd submodules/mmdetection3d
+    - |
+      CHECK_FILE="$SEQUENCE_PATH/.flags/dynamic_objects_3d_sdv.done"
+      CMD="python tools/execute_inference.py --config $DYNAMICS_3D_DET_CONFIG --sequence $SEQUENCE_PATH --cfg-options checkpoint=$DYNAMICS_3D_DET_CHECKPOINT"
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type gpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+# ====================================================
+# 4. NMS & TRACKING
+# ====================================================
+nms:
+  stage: nms
+  needs: 
+    - job: dyn_3d_mh_voxelnext
+      optional: true
+    - job: dyn_3d_mh_lion
+      optional: true
+    - job: dynamic_objects_3d_sdv
+      optional: true
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "DYN"'
+  script:
+    - conda activate "$ENVS_DIR/tracking"
+    - cd submodules/nms
+    - | 
+      if [ "$ARCHITECTURE" == "MH" ]; then 
+         ARGS="--master-sensor lidar"
+      else 
+         ARGS="--camera $CAMERA"
+      fi
+      CHECK_FILE="$SEQUENCE_PATH/.flags/nms.done"
+      CMD="python launcher.py --sequence $SEQUENCE_PATH $ARGS"
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type cpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+tracking:
+  stage: tracking
+  needs: [localization_filter, dynamic_objects_2d, nms]
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "DYN"'
+  script:
+    - conda activate "$ENVS_DIR/tracking"
+    - cd submodules/tracking
+    - | 
+      if [ "$ARCHITECTURE" == "MH" ]; then 
+         ARGS="--master-sensor lidar"
+      else 
+         ARGS="--camera-sensor $CAMERA"
+      fi
+      CHECK_FILE="$SEQUENCE_PATH/.flags/tracking.done"
+      CMD="python execute_tracking.py --sequence $SEQUENCE_PATH $ARGS"
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type cpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+# ====================================================
+# 5. TRAFFIC SIGNS 
+# ====================================================
+lane_mapping:
+  stage: traffic_signs
+  needs: [localization_filter]
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "TS"'
+  script:
+    - conda activate "$ENVS_DIR/mapEnv"
+    - cd submodules/hd-renault-lane-mapping
+    - |
+      if [ "$ARCHITECTURE" == "MH" ]; then
+         CMD="python generate_parquets.py --capsule $SEQUENCE_PATH --credentials_path $MAP_CREDENTIALS_PATH --master_sensor lidar --gps_src gps_vbox"
+      else
+         CMD="python generate_parquets.py --capsule $SEQUENCE_PATH --credentials_path $MAP_CREDENTIALS_PATH --cam $CAMERA"
+      fi
+      CHECK_FILE="$SEQUENCE_PATH/.flags/lane_mapping.done"
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type cpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+cities_extraction:
+  stage: traffic_signs
+  needs: [localization_filter]
+  retry: 2        
+  allow_failure: true
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "TS"'
+  script:
+    - conda activate "$ENVS_DIR/interimage_env"
+    - cd submodules/roadregionfinder
+    - |
+      if [ "$ARCHITECTURE" == "MH" ]; then
+         CMD="python getcityNames.py --capsule $SEQUENCE_PATH --master_sensor lidar --gps_src gps_vbox"
+      else
+         CMD="python getcityNames.py --capsule $SEQUENCE_PATH --cam $CAMERA"
+      fi
+      CHECK_FILE="$SEQUENCE_PATH/.flags/cities_extraction.done"
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type cpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+ts_detection:
+  stage: traffic_signs
+  needs: [extractor]
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "TS"'
+  script:
+    - |
+      set -e
+      export SHARED_BUILD_PATH="$CI_BUILDS_DIR/${CI_COMMIT_SHA}"
+      cd "$SHARED_BUILD_PATH"
+      set -a && source configs/config.env && set +a
+      export ENVS_DIR="$(dirname $(dirname $CI_BUILDS_DIR))/envs/conda"
+      export MAMBA_ROOT_PREFIX="/home/${IPN}/miniforge3"
+      eval "$(/home/${IPN}/miniforge3/bin/conda shell.bash hook)"
+      source /home/${IPN}/miniforge3/etc/profile.d/mamba.sh
+      export LC_ALL=C
+
+      export SEQUENCE_PATH=$(echo "$SEQUENCE_PATH" | sed 's:/*$::')
+      PARENT_DIR=$(dirname "$SEQUENCE_PATH")
+      CAP_NAME=$(basename "$SEQUENCE_PATH")
+      SIBLING="$PARENT_DIR/extracted_${CAP_NAME}"
+      if [ -d "$SIBLING" ]; then export SEQUENCE_PATH="$SIBLING"; fi
+      
+      conda activate "$ENVS_DIR/interimage_env"
+      cd submodules/dcnv4
+      
+      echo "🔧 Configurando entorno CUDA manualmente para: $CONDA_PREFIX"
+      export CUDA_HOME="$CONDA_PREFIX"
+      export PATH="$CONDA_PREFIX/bin:$PATH"
+      export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$CONDA_PREFIX/lib64:$LD_LIBRARY_PATH"
+      
+      if [ "$ARCHITECTURE" == "MH" ]; then
+         CMD="python detection_ts.py --capsule $SEQUENCE_PATH --master_sensor lidar --cfg_det $TSIGNS_2D_DET_CONFIG --ckpt_det $TSIGNS_2D_DET_CHECKPOINT"
+      else
+         CMD="python 2d_detection.py --capsule $SEQUENCE_PATH --master_sensor $CAMERA --cfg_det $TSIGNS_2D_DET_CONFIG --ckpt_det $TSIGNS_2D_DET_CHECKPOINT && python tracking_2d_process.py --capsule $SEQUENCE_PATH --master_sensor $CAMERA --mode bw && python tracking_2d_process.py --capsule $SEQUENCE_PATH --master_sensor $CAMERA --mode fw"
+      fi
+      
+      CHECK_FILE="$SEQUENCE_PATH/.flags/ts_detection.done"
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type gpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+ts_3D_estimation:
+  stage: traffic_signs
+  needs: [extractor]
+  rules:
+    - if: '$ARCHITECTURE == "SDV" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - |
+      set -e
+      export SHARED_BUILD_PATH="$CI_BUILDS_DIR/${CI_COMMIT_SHA}"
+      cd "$SHARED_BUILD_PATH"
+      set -a && source configs/config.env && set +a
+      export ENVS_DIR="$(dirname $(dirname $CI_BUILDS_DIR))/envs/conda"
+      export MAMBA_ROOT_PREFIX="/home/${IPN}/miniforge3"
+      eval "$(/home/${IPN}/miniforge3/bin/conda shell.bash hook)"
+      source /home/${IPN}/miniforge3/etc/profile.d/mamba.sh
+      export LC_ALL=C
+
+      export SEQUENCE_PATH=$(echo "$SEQUENCE_PATH" | sed 's:/*$::')
+      PARENT_DIR=$(dirname "$SEQUENCE_PATH")
+      CAP_NAME=$(basename "$SEQUENCE_PATH")
+      SIBLING="$PARENT_DIR/extracted_${CAP_NAME}"
+      if [ -d "$SIBLING" ]; then export SEQUENCE_PATH="$SIBLING"; fi
+
+      conda activate "$ENVS_DIR/openmmlab"
+      cd submodules/mmdetection3d
+      
+      export CUDA_HOME="$CONDA_PREFIX"
+      export PATH="$CONDA_PREFIX/bin:$PATH"
+      export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$CONDA_PREFIX/lib64:$LD_LIBRARY_PATH"
+
+      CHECK_FILE="$SEQUENCE_PATH/.flags/ts_3D_estimation.done"
+      CMD="python tools/execute_inference.py --config $TSIGNS_3D_ESTIMATION_CONFIG --sequence $SEQUENCE_PATH --cfg-options checkpoint=$TSIGNS_3D_ESTIMATION_CHECKPOINT"
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type gpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+# --- BLOQUE EXCLUSIVO MH ---
+nms_ts_mh:
+  stage: traffic_signs
+  needs: [dyn_3d_mh_voxelnext]
+  rules:
+    - if: '$ARCHITECTURE == "MH" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - conda activate "$ENVS_DIR/tracking"
+    - cd submodules/nms
+    - |
+      CHECK_FILE="$SEQUENCE_PATH/.flags/nms_ts_mh.done"
+      CMD="python launcher.py --sequence $SEQUENCE_PATH --master-sensor lidar --type static_obj"
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type cpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+tracking_ts_mh:
+  stage: traffic_signs
+  needs: [nms_ts_mh]
+  rules:
+    - if: '$ARCHITECTURE == "MH" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - conda activate "$ENVS_DIR/tracking"
+    - cd submodules/trafficsign_tracking
+    - |
+      CHECK_FILE="$SEQUENCE_PATH/.flags/tracking_ts_mh.done"
+      
+      cat << EOF > build_and_run.sh
+      set -e
+      echo "🔧 Compilando Traffic Sign Tracking (LIMPIEZA RADICAL + RELEASE)..."
+      
+      if [ -d "forward_tracking" ]; then
+          echo "--> 🏗️ Building Forward Tracking..."
+          cd forward_tracking && rm -rf build && mkdir build && cd build
+          cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-O3" .. && make -j 6
+          cd ../..
+      fi
+
+      if [ -d "backward_tracking" ]; then
+          echo "--> 🏗️ Building Backward Tracking..."
+          cd backward_tracking && rm -rf build && mkdir build && cd build
+          cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS="-O3" .. && make -j 6
+          cd ../..
+      fi
+
+      echo "🚀 Ejecutando Inferencia Tracking TS..."
+      python3 ../../scripts/resource_manager.py --type cpu --cmd "python execute_tracking.py --sequence $SEQUENCE_PATH --master-sensor lidar"
+      
+      echo "✅ Proceso completado. Creando bandera de éxito..."
+      mkdir -p $SEQUENCE_PATH/.flags
+      touch $CHECK_FILE
+      EOF
+
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "bash build_and_run.sh"  
+      
+# --- FUSIÓN Y RELEVANCE ---
+ts_relevance_3D:
+  stage: traffic_signs
+  needs: 
+    - job: lane_mapping
+    - job: ts_3D_estimation
+      optional: true
+    - job: tracking_ts_mh
+      optional: true
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "TS"'
+  script:
+    - conda activate "$ENVS_DIR/mapEnv"
+    - cd submodules/relevancy_3d
+    - |
+      if [ "$ARCHITECTURE" == "MH" ]; then
+         CMD="python ts_relevancy_map.py --capsule $SEQUENCE_PATH --sw MH --master_sensor lidar --gps_src gps_vbox"
+      else
+         CMD="python ts_relevancy_map.py --capsule $SEQUENCE_PATH --cam $CAMERA"
+      fi
+      CHECK_FILE="$SEQUENCE_PATH/.flags/ts_relevance_3D.done"
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type cpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+ts_fusion_mh:
+  stage: traffic_signs
+  needs: [ts_detection, ts_relevance_3D]
+  rules:
+    - if: '$ARCHITECTURE == "MH" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - conda activate "$ENVS_DIR/mapEnv"
+    - cd submodules/relevancy_3d
+    - |
+      CHECK_FILE="$SEQUENCE_PATH/.flags/ts_fusion_mh.done"
+      CMD="python merge_relevancy_2d.py --capsule $SEQUENCE_PATH --sw MH --master_sensor lidar --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG"
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type cpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+# --- CLASIFICACIÓN ---
+ts_classif_sdv:
+  stage: traffic_signs
+  needs: [ts_detection]
+  rules:
+    - if: '$ARCHITECTURE == "SDV" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - conda activate "$ENVS_DIR/interimage_env"
+    - cd submodules/classification_internimage
+    - |
+      CHECK_FILE="$SEQUENCE_PATH/.flags/ts_classif_sdv.done"
+      CMD="python cls_process.py --capsule $SEQUENCE_PATH --cam $CAMERA --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG --ckpt_cls $TSIGNS_2D_CLASSIF_CHECKPOINT --cls_names $TSIGNS_2D_CLASSIF_CLASS_NAMES --cfg_cls_subsign $TSIGNS_2D_CLASSIF_CONFIG_SUBSIGN --ckpt_cls_subsign $TSIGNS_2D_CLASSIF_CHECKPOINT_SUBSIGN --cls_names_subsign $TSIGNS_2D_CLASSIF_CLASS_NAMES_SUBSIGN"
+
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type gpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+ts_classif_mh:
+  stage: traffic_signs
+  needs: [ts_fusion_mh]
+  rules:
+    - if: '$ARCHITECTURE == "MH" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - conda activate "$ENVS_DIR/interimage_env"
+    - cd submodules/classification_internimage
+    - |
+      CHECK_FILE="$SEQUENCE_PATH/.flags/ts_classif_mh.done"
+      CMD="python cls_process.py --capsule $SEQUENCE_PATH --sw MH --master_sensor lidar --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG --ckpt_cls $TSIGNS_2D_CLASSIF_CHECKPOINT --cls_names $TSIGNS_2D_CLASSIF_CLASS_NAMES"
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type gpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+# --- OCR ---
+ts_ocr_sdv:
+  stage: traffic_signs
+  needs: [ts_detection]
+  rules:
+    - if: '$ARCHITECTURE == "SDV" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - conda activate "$ENVS_DIR/glass"
+    - cd submodules/glass-text-spotting
+    - |
+      CHECK_FILE="$SEQUENCE_PATH/.flags/ts_ocr_sdv.done"
+      CMD="python trafficSign_OCR.py --capsule $SEQUENCE_PATH --cam $CAMERA --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG --model $TSIGNS_OCR_CHECKPOINT --config $TSIGNS_OCR_CONFIG"
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type gpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+ts_ocr_mh:
+  stage: traffic_signs
+  needs: [ts_fusion_mh]
+  rules:
+    - if: '$ARCHITECTURE == "MH" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - |
+      conda activate "$ENVS_DIR/glass"
+      cd submodules/glass-text-spotting
+      
+      echo "🚀 Ejecutando OCR..."
+      CHECK_FILE="$SEQUENCE_PATH/.flags/ts_ocr_mh.done"
+      CMD="python trafficSign_OCR.py --capsule $SEQUENCE_PATH --sw MH --master_sensor lidar --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG --model $TSIGNS_OCR_CHECKPOINT --cfg_ocr $TSIGNS_OCR_CONFIG"
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type gpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+      
+ts_fusion_refinement_mh:
+  stage: traffic_signs
+  needs: [ts_classif_mh, ts_ocr_mh]
+  rules:
+    - if: '$ARCHITECTURE == "MH" && ($SCOPE == "ALL" || $SCOPE == "TS")'
+  script:
+    - conda activate "$ENVS_DIR/mapEnv"
+    - cd submodules/fusion_3d_2d
+    - |
+      CHECK_FILE="$SEQUENCE_PATH/.flags/ts_fusion_refinement_mh.done"
+      CMD="python refine_ids.py --capsule $SEQUENCE_PATH --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG"
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type cpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+# --- FINAL ---
+ts_final_class_selection:
+  stage: traffic_signs
+  needs: 
+    - job: ts_classif_sdv
+      optional: true
+    - job: ts_ocr_sdv
+      optional: true
+    - job: ts_fusion_refinement_mh
+      optional: true
+    - job: cities_extraction
+      optional: true
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "TS"'
+  script:
+    - conda activate "$ENVS_DIR/interimage_env"
+    - cd submodules/pipeline_execution
+    - |
+      CHECK_FILE="$SEQUENCE_PATH/.flags/ts_final_class_selection.done"
+      if [ "$ARCHITECTURE" == "MH" ]; then
+         CMD="python best_class_assignment.py --capsule $SEQUENCE_PATH --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG"
+      else
+         CMD="python match_cls_ocr.py --capsule $SEQUENCE_PATH --cam $CAMERA --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG"
+      fi
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type cpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+ts_relevance_2D:
+  stage: traffic_signs
+  needs: [ts_relevance_3D, ts_final_class_selection]
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "TS"'
+  script:
+    - conda activate "$ENVS_DIR/mapEnv"
+    - cd submodules/relevancy_3d
+    - |
+      CHECK_FILE="$SEQUENCE_PATH/.flags/ts_relevance_2d.done"
+      if [ "$ARCHITECTURE" == "MH" ]; then
+         CMD="python merge_relevancy_2d.py --capsule $SEQUENCE_PATH --sw MH --master_sensor lidar --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG"
+      else
+         CMD="python merge_relevancy_2d.py --capsule $SEQUENCE_PATH --cam $CAMERA --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG"
+      fi
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type cpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+# ====================================================
+# 6. OUTPUTS
+# ====================================================
+ts_outputs_generation:
+  stage: outputs
+  needs: [ts_relevance_2D]
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "TS"'
+  script:
+    - conda activate "$ENVS_DIR/interimage_env"
+    - cd submodules/pipeline_execution
+    - |
+      CHECK_FILE="$SEQUENCE_PATH/.flags/ts_outputs_generation.done"
+      if [ "$ARCHITECTURE" == "MH" ]; then
+         CMD="python generate_outputs_mh.py --capsule $SEQUENCE_PATH --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG --master_sensor lidar"
+      else
+         CMD="python generate_final_csv.py --capsule $SEQUENCE_PATH --master_sensor $CAMERA --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG && python generate_continuous_sl.py --capsule $SEQUENCE_PATH --master_sensor $CAMERA --cfg_cls $TSIGNS_2D_CLASSIF_CONFIG"
+      fi
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type cpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+video_generator:
+  stage: video_generator
+  needs: [extractor]
+  when: manual
+  rules:
+    - if: '$SCOPE == "ALL" || $SCOPE == "DYN" || $SCOPE == "TS"'
+  script:
+    - conda activate "$ENVS_DIR/video_generator"
+    - cd submodules/video_generator_python
+    - |
+      CHECK_FILE="$SEQUENCE_PATH/.flags/video_generator.done"
+      CMD="python execute_video.py --sequence $SEQUENCE_PATH --config $VIDEO_GENERATOR_CONFIG"
+      
+      WRAPPER_CMD="python3 ../../scripts/resource_manager.py --type cpu --cmd '$CMD' && mkdir -p $SEQUENCE_PATH/.flags && touch $CHECK_FILE"
+      python3 ../../scripts/smart_wrapper.py --job "$CI_JOB_NAME" --check "$CHECK_FILE" --cmd "$WRAPPER_CMD"
+
+deploy:
+  stage: deploy
+  script:
+    - echo "Pipeline finalizado para $SEQUENCE_PATH"
+
+cleanup:
+  stage: cleanup
+  when: always
+  script:
+    - echo "Evaluando si se debe limpiar el espacio para $SEQUENCE_PATH..."
+    - |
+      # Ahora la comprobación se hace en Bash, DESPUÉS de haber leído config.env
+      if [ "$SAVE_SPACE" == "true" ]; then
+          echo "🧹 Iniciando limpieza de archivos temporales..."
+          CAM_PATH="$SEQUENCE_PATH/$CAMERA"
+          if [ -d "$CAM_PATH" ]; then rm -rf "$CAM_PATH"; echo "Deleted $CAM_PATH"; fi
+         
+          REL_PATH="$SEQUENCE_PATH/detections/relevancy_3D_TS/$CAMERA"
+          if [ -d "$REL_PATH" ]; then rm -rf "$REL_PATH"; echo "Deleted $REL_PATH"; fi
+         
+          DCN_PATH="$SEQUENCE_PATH/detections_2D/DCNv4/bw_tracking/$CAMERA"
+          if [ -d "$DCN_PATH" ]; then rm -rf "$DCN_PATH"; echo "Deleted $DCN_PATH"; fi
+         
+          MOT_PATH="$SEQUENCE_PATH/motion_data"
+          if [ -d "$MOT_PATH" ]; then rm -rf "$MOT_PATH"; echo "Deleted $MOT_PATH"; fi
+         
+          FLOC_PATH="$SEQUENCE_PATH/filtered_loc"
+          if [ -d "$FLOC_PATH" ]; then rm -rf "$FLOC_PATH"; echo "Deleted $FLOC_PATH"; fi
+         
+          FGPS_PATH="$SEQUENCE_PATH/filtered_gps"
+          if [ -d "$FGPS_PATH" ]; then rm -rf "$FGPS_PATH"; echo "Deleted $FGPS_PATH"; fi
+         
+          echo "✅ Limpieza completada."
+      else
+          echo "⏭️ SAVE_SPACE no es 'true'. Se conservan los archivos."
+      fi

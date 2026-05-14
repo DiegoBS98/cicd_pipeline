@@ -1,0 +1,32 @@
+description: "Configuración de versiones para SDV"
+submodules:
+  lanenet:
+    branch: "inference"
+  daredeevil_extraction_tool:
+    branch: "master"
+  localization:
+    branch: "master"
+  internimage:
+    branch: "devel"
+  mmdetection3d:
+    branch: "devel"
+  nms:
+    branch: "devel"
+  tracking:
+    branch: "SDV"
+  hd-renault-lane-mapping:
+    branch: "relevancy_ts"
+  roadregionfinder:
+    branch: "master"
+  dcnv4:
+    branch: "master"
+  classification_internimage:
+    branch: "master"
+  glass-text-spotting:
+    branch: "master"
+  relevancy_3d:
+    branch: "master"
+  pipeline_execution:
+    branch: "master"
+  video_generator_python:
+    branch: "devel"

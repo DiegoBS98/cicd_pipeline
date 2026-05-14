@@ -1,0 +1,38 @@
+description: "Configuración de versiones para Magic Hat (MH)"
+submodules:
+  lanenet:
+    branch: "inference"
+  daredeevil_extraction_tool:
+    branch: "master"
+  localization:
+    branch: "master"
+  internimage:
+    branch: "devel"
+  nms:
+    branch: "MH"
+  tracking:
+    branch: "MH"
+  hd-renault-lane-mapping:
+    branch: "MH_ts"
+  roadregionfinder:
+    branch: "MH"
+  dcnv4:
+    branch: "MH"
+  classification_internimage:
+    branch: "MH"
+  glass-text-spotting:
+    branch: "MH"
+  relevancy_3d:
+    branch: "MH"
+  pipeline_execution:
+    branch: "refine_outputs"
+  video_generator_python:
+    branch: "devel"
+  voxelnext:
+    branch: "master"
+  lion:
+    branch: "master"
+  trafficsign_tracking:
+    branch: "MH"
+  fusion_3d_2d:
+    branch: "devel"

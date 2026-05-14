@@ -1,0 +1,74 @@
+[submodule "submodules/lanenet"]
+	path = submodules/lanenet
+	url = https://gitlabee.dt.renault.com/autolabelling/lanes/lanenet.git
+	branch = inference
+[submodule "submodules/daredeevil_extraction_tool"]
+	path = submodules/daredeevil_extraction_tool
+	url = https://gitlabee.dt.renault.com/autolabelling/data-tools/daredeevil_extraction_tool.git
+	branch = master
+[submodule "submodules/localization"]
+	path = submodules/localization
+	url = https://gitlabee.dt.renault.com/autolabelling/localization/localization.git
+	branch = master
+[submodule "submodules/internimage"]
+	path = submodules/internimage
+	url = https://gitlabee.dt.renault.com/autolabelling/2d-object-detection/internimage.git
+	branch = devel
+[submodule "submodules/mmdetection3d"]
+	path = submodules/mmdetection3d
+	url = https://gitlabee.dt.renault.com/autolabelling/3d-object-detection/mmdetection3d.git
+	branch = main
+[submodule "submodules/nms"]
+	path = submodules/nms
+	url = https://gitlabee.dt.renault.com/autolabelling/multinetalgorithms/nms.git
+	branch = devel
+[submodule "submodules/tracking"]
+	path = submodules/tracking
+	url = https://gitlabee.dt.renault.com/autolabelling/tracking/tracking.git
+	branch = SDV
+[submodule "submodules/hd-renault-lane-mapping"]
+	path = submodules/hd-renault-lane-mapping
+	url = https://gitlabee.dt.renault.com/autolabelling/map/hd-renault-lane-mapping.git
+	branch = relevancy_ts
+[submodule "submodules/roadregionfinder"]
+	path = submodules/roadregionfinder
+	url = https://gitlabee.dt.renault.com/autolabelling/traffic-signs/roadregionfinder.git
+	branch = master
+[submodule "submodules/dcnv4"]
+	path = submodules/dcnv4
+	url = https://gitlabee.dt.renault.com/autolabelling/2d-object-detection/dcnv4.git
+	branch = master
+[submodule "submodules/classification_internimage"]
+	path = submodules/classification_internimage
+	url = https://gitlabee.dt.renault.com/autolabelling/traffic-signs/classification_internimage.git
+	branch = master
+[submodule "submodules/glass-text-spotting"]
+	path = submodules/glass-text-spotting
+	url = https://gitlabee.dt.renault.com/autolabelling/traffic-signs/glass-text-spotting.git
+	branch = master
+[submodule "submodules/relevancy_3d"]
+	path = submodules/relevancy_3d
+	url = https://gitlabee.dt.renault.com/autolabelling/traffic-signs/relevancy_3d.git
+	branch = master
+[submodule "submodules/pipeline_execution"]
+	path = submodules/pipeline_execution
+	url = https://gitlabee.dt.renault.com/autolabelling/traffic-signs/pipeline_execution.git
+	branch = master
+[submodule "submodules/video_generator_python"]
+	path = submodules/video_generator_python
+	url = https://gitlabee.dt.renault.com/autolabelling/data-tools/video_generator_python.git
+	branch = devel
+[submodule "submodules/voxelnext"]
+	path = submodules/voxelnext
+	url = https://gitlabee.dt.renault.com/autolabelling/3d-object-detection/voxelnext.git
+	branch = master
+[submodule "submodules/lion"]
+	path = submodules/lion
+	url = https://gitlabee.dt.renault.com/autolabelling/3d-object-detection/lion.git
+	branch = master
+[submodule "submodules/trafficsign_tracking"]
+	path = submodules/trafficsign_tracking
+	url = https://gitlabee.dt.renault.com/autolabelling/tracking/trafficsign_tracking.git
+[submodule "submodules/fusion_3d_2d"]
+	path = submodules/fusion_3d_2d
+	url = https://gitlabee.dt.renault.com/autolabelling/traffic-signs/fusion_3d_2d.git

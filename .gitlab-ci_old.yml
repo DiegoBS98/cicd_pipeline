@@ -1,0 +1,235 @@
+variables:
+  #GIT_SUBMODULE_STRATEGY: recursive
+  http_proxy: "http://$IPN:$DGX_USERNAME_PASSWORD@cosmos-vip.intra.renault.fr:3128"
+  https_proxy: "http://$IPN:$DGX_USERNAME_PASSWORD@cosmos-vip.intra.renault.fr:3128"
+  HTTP_PROXY: "http://$IPN:$DGX_USERNAME_PASSWORD@cosmos-vip.intra.renault.fr:3128"
+  HTTPS_PROXY: "http://$IPN:$DGX_USERNAME_PASSWORD@cosmos-vip.intra.renault.fr:3128"
+  #CAPSULES_FILE_PATH
+  #CAMERA
+  #DEBUG
+
+stages:
+  - prepare
+  - generate_pipelines
+  - compile_dependencies
+  - trigger_children
+
+# Add global error handling
+before_script:
+  - set -e  # Exit immediately if any command fails
+  - set -o pipefail  # Fail if any command in a pipeline fails
+
+prepare:
+  stage: prepare
+  script:
+    # Set umask for proper file permissions (drwxrwsr-x = 2775)
+    - umask 002
+
+    - echo "Preparing data"
+    - echo "CI_BUILDS_DIR is $CI_BUILDS_DIR"
+    - echo "GIT_CLONE_PATH is $GIT_CLONE_PATH"
+    - echo "CI_PROJECT_DIR is $CI_PROJECT_DIR"
+    - whoami
+
+    - echo $http_proxy 
+    - echo $https_proxy 
+    - echo $HTTP_PROXY
+    - echo $HTTPS_PROXY
+    - git config --list
+    - git config --global http.sslBackend gnutls
+    - git config --global http.sslVerify false
+    - git config --global http.proxy $http_proxy
+    - git config --list
+
+    # CREATE SHARED BUILD LOCATION AND CLONE DIRECTLY THERE
+    - SHARED_BUILD_PATH="$CI_BUILDS_DIR/${CI_COMMIT_SHA}"
+    # Clean up any existing shared build to ensure consistency
+    - rm -rf "$SHARED_BUILD_PATH"
+    - echo "Shared build location will be created at $SHARED_BUILD_PATH"
+    
+    # Clone the repository directly to shared location
+    - git clone "$CI_REPOSITORY_URL" "$SHARED_BUILD_PATH"
+    - cd "$SHARED_BUILD_PATH"
+    - git checkout "$CI_COMMIT_SHA"
+    
+    # Get latest version of the submodules (now in shared location)
+    - git submodule status
+    - git submodule sync --recursive
+    - git submodule foreach --recursive git fetch
+    - git submodule update --init --recursive
+    - git submodule status
+    - echo "Repository and submodules downloaded directly to shared build location"
+
+    # Get configuration file of choice in repository (removing comments and empty lines)
+    - echo "Config File Path - ${CONFIG_FILE_PATH}"
+    - mkdir -p "$SHARED_BUILD_PATH/configs"
+    - grep -v -e '^\s*$' -e '^#' ${CONFIG_FILE_PATH} > "$SHARED_BUILD_PATH/configs/config.env"
+    - echo "Configuration file created in shared build location"
+
+    # Verify required files exist before job completion
+    - |
+      if [ ! -f "$SHARED_BUILD_PATH/configs/config.env" ]; then
+        echo "ERROR: config.env was not created properly in shared build"
+        exit 1
+      fi
+    - |
+      if [ ! -d "$SHARED_BUILD_PATH/submodules" ]; then
+        echo "ERROR: submodules directory does not exist in shared build"
+        exit 1
+      fi
+    
+    - echo "Shared build created at $SHARED_BUILD_PATH with git repositories preserved"
+    - echo "Repository and submodules copied to shared location"
+    
+    # Create symbolic links in current directory for artifacts
+    - cd "$CI_PROJECT_DIR"
+    - ln -sf "$SHARED_BUILD_PATH/submodules" ./submodules
+    - ln -sf "$SHARED_BUILD_PATH/configs" ./configs
+    
+    # Inform of scope of pipeline
+    - echo "Pipeline scope - ${SCOPE}"
+  rules:
+    - if: '$DEBUG == "true"'
+      when: manual
+      allow_failure: true
+    - when: on_success
+      allow_failure: false
+  retry: 2
+
+generate_pipelines:
+  stage: generate_pipelines
+  needs: [prepare]
+  script:
+    # Load configuration from shared build location
+    - SHARED_BUILD_PATH="$CI_BUILDS_DIR/${CI_COMMIT_SHA}"
+    - |
+      if [ -f "$SHARED_BUILD_PATH/configs/config.env" ]; then
+        echo "Loading configuration from shared build location"
+        set -a  # Automatically export all variables
+        source "$SHARED_BUILD_PATH/configs/config.env"
+        set +a  # Stop auto-exporting
+        export CAPSULES_FILE_PATH ARCHITECTURE CAMERA DEBUG EXTRACTION_OVERWRITE CONFIG_FILE_PATH
+      else
+        echo "ERROR: Config file not found in shared build location: $SHARED_BUILD_PATH/configs/config.env"
+        exit 1
+      fi
+    
+    # Initialize conda
+    - eval "$(/home/${IPN}/miniforge3/bin/conda shell.bash hook)"
+    - source /home/${IPN}/miniforge3/etc/profile.d/mamba.sh
+    - ENVS_DIR="$(dirname $(dirname $CI_BUILDS_DIR))/envs/conda"
+    - conda activate "$ENVS_DIR/mapEnv"
+
+    # Pipeline variables
+    - echo "CAPSULES_FILE_PATH = $CAPSULES_FILE_PATH"
+    - echo "CONFIG_FILE_PATH = $CONFIG_FILE_PATH"
+    - echo "ARCHITECTURE = $ARCHITECTURE"
+    - echo "CAMERA = $CAMERA"
+    - echo "DEBUG = $DEBUG"
+    - echo "EXTRACTION_OVERWRITE = $EXTRACTION_OVERWRITE"
+    
+    # Generate child pipeline configurations
+    - echo "Generating child pipeline configurations"
+    - echo "CAPSULES_FILE_PATH = $CAPSULES_FILE_PATH"
+    - python generate_child_pipelines.py
+    # Verify the generated file exists and is valid
+    - |
+      if [ ! -f ".gitlab-ci-dynamic.yml" ]; then
+        echo "ERROR: .gitlab-ci-dynamic.yml was not generated"
+        exit 1
+      fi
+    - |
+      if [ ! -s ".gitlab-ci-dynamic.yml" ]; then
+        echo "ERROR: .gitlab-ci-dynamic.yml is empty"
+        exit 1
+      fi
+    - echo "Successfully generated .gitlab-ci-dynamic.yml"
+    - echo "Contents:"
+    - cat .gitlab-ci-dynamic.yml
+  rules:
+    - if: '$DEBUG == "true"'
+      when: manual
+      allow_failure: true
+    - when: on_success
+      allow_failure: false
+  artifacts:
+    paths:
+      - .gitlab-ci-dynamic.yml
+    expire_in: 12h
+    when: on_success  # Only upload artifacts if job succeeds
+  retry: 2
+
+compile_dependencies:
+  stage: compile_dependencies
+  needs: [prepare]
+  script:
+    # Use shared build location directly (don't download artifacts)
+    - SHARED_BUILD_PATH="$CI_BUILDS_DIR/${CI_COMMIT_SHA}"
+    - echo "Using shared build location - $SHARED_BUILD_PATH"
+    - |
+      if [ ! -d "$SHARED_BUILD_PATH/submodules" ]; then
+        echo "ERROR: Shared build location not found or incomplete"
+        exit 1
+      fi
+    
+    # Initialize conda
+    - eval "$(/home/${IPN}/miniforge3/bin/conda shell.bash hook)"
+    - source /home/${IPN}/miniforge3/etc/profile.d/mamba.sh
+    - ENVS_DIR="$(dirname $(dirname $CI_BUILDS_DIR))/envs/conda"
+    - conda activate "$ENVS_DIR/tracking"
+    
+    # Build forward_tracking in shared location
+    - cd "$SHARED_BUILD_PATH/submodules/tracking/forward_tracking"
+    - mkdir -p build
+    - cd build
+    - cmake ..
+    - make -j 6
+    
+    # Build backward_tracking in shared location
+    - cd "$SHARED_BUILD_PATH/submodules/tracking/backward_tracking"
+    - mkdir -p build
+    - cd build
+    - cmake ..
+    - make -j 6
+    
+    # Build localization (without GPS) in shared location
+    - cd "$SHARED_BUILD_PATH/submodules/localization/forward_localization"
+    - mkdir -p build
+    - cd build
+    - cmake ..
+    - make -j 6
+    - cd "$SHARED_BUILD_PATH/submodules/localization/backward_localization"
+    - mkdir -p build
+    - cd build
+    - cmake ..
+    - make -j 6
+    
+    # Build localization (with GPS) in shared location using build_gps folders
+    - cd "$SHARED_BUILD_PATH/submodules/localization/forward_localization"
+    - mkdir -p build_gps
+    - cd build_gps
+    - cmake .. -DCMAKE_CXX_FLAGS="-DUSE_GPS"
+    - make -j 6
+    - cd "$SHARED_BUILD_PATH/submodules/localization/backward_localization"
+    - mkdir -p build_gps
+    - cd build_gps
+    - cmake .. -DCMAKE_CXX_FLAGS="-DUSE_GPS"
+    - make -j 6
+    
+    - echo "Tracking and localization builds completed in shared location"
+  retry: 2
+
+trigger_children:
+  stage: trigger_children
+  needs: [prepare, generate_pipelines, compile_dependencies]
+  trigger:
+    include:
+      - artifact: .gitlab-ci-dynamic.yml
+        job: generate_pipelines
+    strategy: depend
+  rules:
+    - if: '$DEBUG == "true"'
+      when: manual
+      allow_failure: true
+    - when: on_success
+      allow_failure: false
